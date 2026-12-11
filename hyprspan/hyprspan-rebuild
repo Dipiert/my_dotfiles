@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Rebuild the hyprspan plugin against the Hyprland version currently running.
+#
+# hyprspan hooks Hyprland internals, so it must be recompiled after every
+# Hyprland upgrade. Run this, then restart Hyprland (log out/in or
+# `omarchy restart hyprland`). Never overwrite a .so that Hyprland has already
+# memory-mapped: that can crash the compositor with SIGILL. This script always
+# installs a fresh versioned filename and repoints the `hyprspan.so` symlink,
+# so the old mapping survives until the next restart.
+#
+# Upstream `main` targets Hyprland 0.57+. The 0.56.x series uses commit
+# 97700ec, the last build before the 0.57 port.
+#
+# Local patch: order XWayland monitors by their physical position so X11
+# clients (Citrix) see the same left-to-right order as the real layout.
+set -euo pipefail
+
+REPO="https://github.com/gondhijagapathi/hyprspan"
+SRC="${HOME}/.local/src/hyprspan"
+DEST_DIR="${HOME}/.local/lib/hyprspan"
+DEST="${DEST_DIR}/hyprspan.so"
+PATCH="${DEST_DIR}/local-xwayland-order.patch"
+REF_056="97700ec"
+
+version="$(hyprctl version 2>/dev/null | sed -n 's/^Hyprland \([0-9][0-9.]*\).*/\1/p' | head -n1)"
+if [ -z "$version" ]; then
+  echo "error: could not read the running Hyprland version (is Hyprland running?)" >&2
+  exit 1
+fi
+major_minor="$(printf '%s' "$version" | cut -d. -f1-2)"
+
+if printf '%s\n0.56\n' "$major_minor" | sort -V -C; then
+  ref="$REF_056"
+else
+  ref="origin/main"
+fi
+
+if [ ! -f "$PATCH" ]; then
+  echo "error: local patch not found: $PATCH" >&2
+  exit 1
+fi
+
+if [ -d "$SRC/.git" ]; then
+  git -C "$SRC" fetch -q --all --tags --prune
+else
+  git clone -q "$REPO" "$SRC"
+fi
+
+# Discard any previous local edits; the patch file is the single source of truth.
+git -C "$SRC" checkout -q -f "$ref"
+if ! git -C "$SRC" apply --3way "$PATCH"; then
+  echo "error: $PATCH does not apply to ${ref}." >&2
+  echo "       Hyprland may have changed; update the patch before rebuilding." >&2
+  exit 1
+fi
+# Keep the patched worktree readable with plain `git diff`.
+git -C "$SRC" reset -q
+
+make -C "$SRC" clean >/dev/null
+make -C "$SRC"
+
+# Never overwrite a file Hyprland may have mapped. Keep the last two builds so a
+# plugin loaded from the previous one stays valid until the compositor restarts.
+stamp="$(date +%Y%m%d-%H%M%S)"
+build="${DEST_DIR}/hyprspan-${version}-${stamp}.so"
+install -m755 "$SRC/hyprspan.so" "$build"
+ln -sfn "$(basename "$build")" "$DEST"
+mapfile -t old < <(ls -1t "${DEST_DIR}"/hyprspan-*.so 2>/dev/null | tail -n +3)
+if [ "${#old[@]}" -gt 0 ]; then
+  rm -f -- "${old[@]}"
+fi
+
+echo
+echo "Built hyprspan for Hyprland ${version} (${ref}) -> ${build}"
+echo "Symlink: ${DEST} -> $(basename "$build")"
+if hyprctl plugin list 2>/dev/null | grep -q hyprspan; then
+  echo "hyprspan is currently loaded from an older build; restart Hyprland to pick this up."
+fi

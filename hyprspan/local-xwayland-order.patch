@@ -1,0 +1,76 @@
+diff --git i/main.cpp w/main.cpp
+index 05c15bd..3d122ed 100644
+--- i/main.cpp
++++ w/main.cpp
+@@ -17,6 +17,7 @@
+ #include <hyprland/src/Compositor.hpp>
+ #include <hyprland/src/plugins/HookSystem.hpp>
+ #include <hyprland/src/animation/WorkspaceAnimationController.hpp>
++#include <hyprland/src/config/ConfigValue.hpp>
+ #include <hyprland/src/desktop/Workspace.hpp>
+ #include <hyprland/src/desktop/state/FocusState.hpp>
+ #include <hyprland/src/desktop/state/LayerState.hpp>
+@@ -29,6 +30,7 @@
+ #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+ #include <hyprland/src/managers/fullscreen/handler/FullscreenHandler.hpp>
+ #include <hyprland/src/output/Monitor.hpp>
++#include <hyprland/src/protocols/XDGOutput.hpp>
+ #include <hyprland/src/render/Renderer.hpp>
+ #include <hyprland/src/state/MonitorState.hpp>
+ #include <hyprland/src/xwayland/XSurface.hpp>
+@@ -111,6 +113,34 @@ namespace {
+         RESOLVE_NO_XINERAMA,
+     };
+ 
++    // Hyprland numbers monitors in the order it discovers them and packs the X11 layout in that same order, so
++    // X11 apps can see monitors in a different left-to-right order than they are physically arranged. Repack the
++    // X11 layout in real left-to-right order, keeping X11 coordinates a translation of the real layout. Without
++    // this, a client's Xinerama indices name different monitors than the ones its window actually covers.
++    void orderXWaylandMonitors() {
++        static auto PZERO = CConfigValue<Config::INTEGER>("xwayland:force_zero_scaling");
++
++        std::vector<PHLMONITOR> monitors;
++        for (auto const& m : State::monitorState()->monitors()) {
++            if (m->m_enabled)
++                monitors.emplace_back(m);
++        }
++
++        std::ranges::sort(monitors, [](const PHLMONITOR& a, const PHLMONITOR& b) {
++            return a->position().x == b->position().x ? a->position().y < b->position().y : a->position().x < b->position().x;
++        });
++
++        Vector2D pos{0, 0};
++        for (auto const& m : monitors) {
++            m->setXWaylandPosition(pos);
++            pos.x += *PZERO ? m->transformedSize().x : m->size().x;
++            m->setXWaylandScale(*PZERO ? m->scale() : 1.F);
++        }
++
++        if (PROTO::xdgOutput)
++            PROTO::xdgOutput->updateAllOutputs();
++    }
++
+     // Turns the request's Xinerama edge indices into the monitors it covers and its box in layout coordinates.
+     //
+     // Hyprland gives X11 clients their own monitor layout: one top-aligned row in monitor order, at
+@@ -626,6 +656,12 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+             refreshCoverage();
+     }));
+     g_listeners.emplace_back(events.monitor.layoutChanged.listen([] { scheduleReresolve(); }));
++    // arrange() repacks the X11 layout in monitor-discovery order on every layout change; restore the real order.
++    g_listeners.emplace_back(events.monitor.layoutChanged.listen([] { orderXWaylandMonitors(); }));
++
++    // Xwayland is usually already running when the plugin is loaded from autostart, so fix its layout now and
++    // give it a moment to apply before the requests restored below are resolved against the new Xinerama screens.
++    orderXWaylandMonitors();
+ 
+     // Xwayland may already be running, in which case the constructor hook above has missed it.
+     HYPRATOMS.try_emplace(FULLSCREEN_MONITORS, XCB_ATOM_NONE);
+@@ -639,6 +675,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+         if (fullscreenMonitorsAtom() != XCB_ATOM_NONE)
+             restoreRequests(CONN);
+     }
++    scheduleReresolve();
+ 
+     return {"hyprspan", "Spans fullscreen XWayland windows across monitors via _NET_WM_FULLSCREEN_MONITORS", "Jagapathi", "0.1"};
+ }
